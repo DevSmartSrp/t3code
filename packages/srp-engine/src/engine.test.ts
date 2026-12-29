@@ -1,0 +1,275 @@
+// oxlint-disable effecttsgo/node-builtin-import -- fixture repositories are synchronous temp folders; no Effect runtime in this package.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  applyProposal,
+  buildAgentContext,
+  changedPathsFromDiff,
+  preflightDiff,
+  findClearTextSecret,
+  generateProposal,
+  parseYamlSubset,
+  preflight,
+  readSrp,
+  validateSrp,
+} from "./engine.ts";
+
+const forkRoot = NodeURL.fileURLToPath(new URL("../../..", import.meta.url));
+
+const fixtureRepo = (): string => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "srp-engine-"));
+  NodeFS.writeFileSync(
+    NodePath.join(root, "package.json"),
+    JSON.stringify({
+      name: "fixture-monorepo",
+      scripts: { build: "make build", test: "make test" },
+    }),
+  );
+  NodeFS.writeFileSync(NodePath.join(root, "AGENTS.md"), "# Fixture\nRead me first.\n");
+  NodeFS.writeFileSync(NodePath.join(root, "LICENSE"), "MIT\n");
+  NodeFS.mkdirSync(NodePath.join(root, "packages", "contracts"), { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(root, "packages", "contracts", "package.json"),
+    JSON.stringify({ name: "@fixture/contracts", exports: { ".": "./src/index.ts" } }),
+  );
+  NodeFS.mkdirSync(NodePath.join(root, "apps", "server"), { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(root, "apps", "server", "package.json"),
+    JSON.stringify({
+      name: "@fixture/server",
+      dependencies: { "@fixture/contracts": "workspace:*" },
+    }),
+  );
+  return root;
+};
+
+describe("srp-engine", () => {
+  it("generates a proposal for the fork itself with provenance and unknowns", () => {
+    const proposal = generateProposal(forkRoot);
+    const paths = Object.keys(proposal.files);
+    expect(paths).toContain(".srp/manifest.yaml");
+    expect(paths).toContain(".srp/identity/server.json");
+    expect(paths).toContain(".srp/contracts/contracts.json");
+    const contract = JSON.parse(proposal.files[".srp/contracts/contracts.json"] ?? "{}") as {
+      compatibility: string;
+      consumers: string[];
+      provenance: { source: string };
+    };
+    expect(contract.compatibility).toBe("unknown");
+    expect(contract.consumers.length).toBeGreaterThan(0);
+    expect(contract.provenance.source).toBe("packages/contracts/package.json");
+    expect(proposal.unknowns.length).toBeGreaterThan(0);
+    expect(proposal.evidence.agentDocs).toContain("AGENTS.md");
+  });
+
+  it("applies to a fixture repo and validates ok, then is idempotent", () => {
+    const root = fixtureRepo();
+    const proposal = generateProposal(root);
+    expect(() => applyProposal(root, proposal, { approved: false })).toThrow();
+    const first = applyProposal(root, proposal, { approved: true });
+    expect(first.written.length).toBeGreaterThan(0);
+    expect(first.conflicts).toEqual([]);
+    const validation = validateSrp(root);
+    expect(validation.errors).toEqual([]);
+    expect(validation.ok).toBe(true);
+    expect(validation.warnings.length).toBeGreaterThan(0);
+    const second = applyProposal(root, generateProposal(root), { approved: true });
+    expect(second.written).toEqual([]);
+    expect(second.conflicts).toEqual([]);
+    expect(readSrp(root).status).toBe("declared");
+  });
+
+  it("preserves human edits as conflicts instead of overwriting", () => {
+    const root = fixtureRepo();
+    applyProposal(root, generateProposal(root), { approved: true });
+    const identityPath = NodePath.join(root, ".srp", "identity", "server.json");
+    NodeFS.writeFileSync(
+      identityPath,
+      '{"identity":"urn:srp:example.com:component:fixture/server","name":"human"}\n',
+    );
+    const result = applyProposal(root, generateProposal(root), { approved: true });
+    expect(result.conflicts).toContain(".srp/identity/server.json");
+    expect(NodeFS.readFileSync(identityPath, "utf8")).toContain('"human"');
+  });
+
+  it("preflight warns on a declared contract path without a System Change, quiet with one", () => {
+    const root = fixtureRepo();
+    applyProposal(root, generateProposal(root), { approved: true });
+    const warned = preflight(root, ["packages/contracts/src/index.ts"]);
+    expect(warned.touchedContracts.length).toBe(1);
+    expect(warned.warnings.length).toBe(1);
+    NodeFS.mkdirSync(NodePath.join(root, ".srp", "changes"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(root, ".srp", "changes", "add-field.json"),
+      JSON.stringify({
+        identity: "urn:srp:srp.example.org:system-change:fixture-monorepo/add-field",
+        title: "Add optional field",
+        affects: warned.touchedContracts,
+        compatibility: "compatible",
+        rollback: "Remove the field.",
+      }),
+    );
+    const quiet = preflight(root, ["packages/contracts/src/index.ts"]);
+    expect(quiet.warnings).toEqual([]);
+    expect(quiet.coveredBy.length).toBe(1);
+  });
+
+  it("reports no declaration for a repo without .srp/", () => {
+    const root = fixtureRepo();
+    expect(readSrp(root).status).toBe("no-declaration");
+    expect(preflight(root, ["packages/contracts/src/index.ts"]).status).toBe("no-declaration");
+    expect(validateSrp(root).ok).toBe(false);
+  });
+
+  it("reads the fork overlay: 4 contracts, explicit unknowns", () => {
+    const read = readSrp(forkRoot);
+    expect(read.status).toBe("declared");
+    expect(read.contracts.length).toBe(4);
+    expect(read.unknowns.length).toBeGreaterThanOrEqual(6);
+    const validation = validateSrp(forkRoot);
+    expect(validation.errors).toEqual([]);
+    expect(validation.ok).toBe(true);
+  });
+
+  it("refuses proposal paths outside .srp/ and never follows symlinks on apply", () => {
+    const root = fixtureRepo();
+    const proposal = generateProposal(root);
+    const evil = { ...proposal, files: { "../escape.json": "{}", ...proposal.files } };
+    expect(() => applyProposal(root, evil, { approved: true })).toThrow();
+    expect(NodeFS.existsSync(NodePath.join(root, "..", "escape.json"))).toBe(false);
+    const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "srp-outside-"));
+    NodeFS.symlinkSync(outside, NodePath.join(root, ".srp"));
+    const result = applyProposal(root, proposal, { approved: true });
+    expect(result.written).toEqual([]);
+    expect(result.conflicts.length).toBeGreaterThan(0);
+  });
+
+  it("detects clear-text secrets in JSON and YAML, ignores references", () => {
+    expect(findClearTextSecret('{"password": "hunter2hunter2"}')).toBe("password");
+    expect(findClearTextSecret("api_key: abcdefgh1234")).toBe("api_key");
+    expect(findClearTextSecret('password: "vault:prod/db"')).toBe(undefined);
+    expect(findClearTextSecret('api_key: "example-key-here"')).toBe(undefined);
+    const root = fixtureRepo();
+    applyProposal(root, generateProposal(root), { approved: true });
+    NodeFS.writeFileSync(
+      NodePath.join(root, ".srp", "knowledge", "leak.json"),
+      '{"access_token": "tok_123456789"}\n',
+    );
+    expect(validateSrp(root).ok).toBe(false);
+  });
+
+  it("yaml subset: inline lists parse, duplicate keys and nested maps error", () => {
+    expect(parseYamlSubset("a: [1, two]\nb:\n  c: true\n")).toEqual({
+      a: [1, "two"],
+      b: { c: true },
+    });
+    expect(parseYamlSubset("empty:\nother: 1\n")).toEqual({ empty: null, other: 1 });
+    expect(() => parseYamlSubset("a: 1\na: 2\n")).toThrow();
+    expect(() => parseYamlSubset("items:\n  - name: x\n")).toThrow();
+  });
+
+  it("slug collisions get distinct identities and files", () => {
+    const root = fixtureRepo();
+    NodeFS.mkdirSync(NodePath.join(root, "packages", "server"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(root, "packages", "server", "package.json"),
+      JSON.stringify({ name: "@fixture/server-pkg" }),
+    );
+    const proposal = generateProposal(root);
+    const identities = Object.keys(proposal.files).filter((f) => f.includes("/identity/"));
+    expect(identities).toContain(".srp/identity/apps-server.json");
+    expect(identities).toContain(".srp/identity/packages-server.json");
+    const ids = identities.map(
+      (f) => (JSON.parse(proposal.files[f] ?? "{}") as { identity: string }).identity,
+    );
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("rejects invalid authority and missing repository root", () => {
+    const root = fixtureRepo();
+    expect(() => generateProposal(root, { authority: "Example Org" })).toThrow();
+    expect(() => generateProposal(NodePath.join(root, "does-not-exist"))).toThrow();
+  });
+
+  it("preflight: prefix boundary, traversal and pending change do not cover", () => {
+    const root = fixtureRepo();
+    applyProposal(root, generateProposal(root), { approved: true });
+    expect(preflight(root, ["packages/contracts2/src/index.ts"]).warnings).toEqual([]);
+    expect(preflight(root, ["packages/contracts/../../etc/passwd"]).warnings).toEqual([]);
+    expect(
+      preflight(root, ["./packages/contracts/src/index.ts", "packages/contracts/src/index.ts"])
+        .warnings.length,
+    ).toBe(1);
+    NodeFS.mkdirSync(NodePath.join(root, ".srp", "changes"), { recursive: true });
+    const touched = preflight(root, ["packages/contracts/src/index.ts"]).touchedContracts;
+    NodeFS.writeFileSync(
+      NodePath.join(root, ".srp", "changes", "pending.json"),
+      JSON.stringify({
+        identity: "urn:srp:srp.example.org:system-change:fixture-monorepo/pending",
+        title: "Pending change",
+        approval: "pending-human-approval",
+        affects: touched,
+      }),
+    );
+    expect(preflight(root, ["packages/contracts/src/index.ts"]).warnings.length).toBe(1);
+  });
+
+  it("human file merely mentioning srp-engine is preserved; stale generated reported", () => {
+    const root = fixtureRepo();
+    applyProposal(root, generateProposal(root), { approved: true });
+    const identityPath = NodePath.join(root, ".srp", "identity", "server.json");
+    NodeFS.writeFileSync(identityPath, '{"note":"hand-written, mentions srp-engine in prose"}\n');
+    NodeFS.writeFileSync(
+      NodePath.join(root, ".srp", "knowledge", "old.json"),
+      '{"generated_by": "srp-engine", "id": "old"}\n',
+    );
+    const result = applyProposal(root, generateProposal(root), { approved: true });
+    expect(result.conflicts).toContain(".srp/identity/server.json");
+    expect(result.stale).toContain(".srp/knowledge/old.json");
+    expect(NodeFS.existsSync(NodePath.join(root, ".srp", "knowledge", "old.json"))).toBe(true);
+  });
+
+  it("generation is deterministic", () => {
+    const root = fixtureRepo();
+    const a = generateProposal(root);
+    const b = generateProposal(root);
+    expect(a.files).toEqual(b.files);
+    expect(Object.keys(a.files)).toEqual(Object.keys(a.files).toSorted());
+    expect(a.unknowns).toEqual(b.unknowns);
+  });
+
+  it("agent context: declared contracts and unknowns, bounded and sanitized", () => {
+    const declared = buildAgentContext(forkRoot);
+    expect(declared.status).toBe("declared");
+    expect(declared.contractCount).toBe(4);
+    expect(declared.text).toContain("<srp>");
+    expect(declared.text).toContain("compatibility=unknown");
+    expect(new TextEncoder().encode(declared.text).length).toBeLessThanOrEqual(3600);
+    const root = fixtureRepo();
+    const none = buildAgentContext(root);
+    expect(none.status).toBe("no-declaration");
+    expect(none.text).toContain("Absence is not permission");
+  });
+
+  it("preflights a unified diff against declared contracts", () => {
+    const root = fixtureRepo();
+    applyProposal(root, generateProposal(root), { approved: true });
+    const diff = [
+      "diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts",
+      "--- a/packages/contracts/src/index.ts",
+      "+++ b/packages/contracts/src/index.ts",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+      "diff --git a/README.md b/README.md",
+      "+++ b/README.md",
+    ].join("\n");
+    expect(changedPathsFromDiff(diff)).toEqual(["README.md", "packages/contracts/src/index.ts"]);
+    expect(preflightDiff(root, diff).warnings.length).toBe(1);
+  });
+});
