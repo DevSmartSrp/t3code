@@ -110,7 +110,7 @@ jobs:
           DMG=$(find dist -name '*.dmg' | head -1)
           test -n "$DMG"
           echo "dmg: $DMG"
-          NOTES='Fork SRP (DevSmartSrp/t3code), sincronizado com o upstream pingdotgg/t3code em 1ee5531e, com a correção do portão e o experimento SRP (commit e20cc48 na main). Instalador macOS arm64 sem assinatura Apple: na primeira abertura, o macOS pedirá confirmação manual (clique com o botão direito no app e escolha Abrir, ou permita em Ajustes do Sistema > Privacidade e Segurança). Fork não oficial, sem afiliação com a T3 Tools.'
+          NOTES='Fork SRP (DevSmartSrp/t3code), sincronizado com o upstream pingdotgg/t3code em 1ee5531e, com a correção do portão e o experimento SRP + Devin Cloud/UI/DeepWiki/SSH (commit 55d77f5 na main). Instalador macOS arm64 sem assinatura Apple: na primeira abertura, o macOS pedirá confirmação manual (clique com o botão direito no app e escolha Abrir, ou permita em Ajustes do Sistema > Privacidade e Segurança). Fork não oficial, sem afiliação com a T3 Tools.'
           if gh release view srp-v0.1.18-20261230 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload srp-v0.1.18-20261230 "$DMG" --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit srp-v0.1.18-20261230 --notes "$NOTES" --repo "$GITHUB_REPOSITORY"
