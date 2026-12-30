@@ -65,6 +65,7 @@ jobs:
       runner: macos-14
       platform: mac
       arch: arm64
+      label: macOS arm64
       artifact_name: desktop-macos-arm64-srp
       clerk_publishable_key: ${{ needs.config.outputs.clerk_publishable_key }}
       clerk_frontend_api_url: ${{ needs.config.outputs.clerk_frontend_api_url }}
