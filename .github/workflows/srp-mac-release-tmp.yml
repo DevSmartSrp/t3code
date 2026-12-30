@@ -1,0 +1,104 @@
+name: srp-mac-release-tmp
+"on":
+  push:
+    branches: [srp-mac-release-tmp]
+    paths: ['.github/workflows/srp-mac-release-tmp.yml']
+permissions:
+  contents: write
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      clerk_publishable_key: ${{ steps.c.outputs.clerk_publishable_key }}
+      clerk_frontend_api_url: ${{ steps.c.outputs.clerk_frontend_api_url }}
+      clerk_jwt_template: ${{ steps.c.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ steps.c.outputs.clerk_cli_oauth_client_id }}
+      t3_connect_relay_url: ${{ steps.c.outputs.t3_connect_relay_url }}
+      t3_connect_relay_issuer_url: ${{ steps.c.outputs.t3_connect_relay_issuer_url }}
+      t3_connect_bootstrap_token_audience: ${{ steps.c.outputs.t3_connect_bootstrap_token_audience }}
+      t3_connect_dpop_token_audience: ${{ steps.c.outputs.t3_connect_dpop_token_audience }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        run: |
+          set -euo pipefail
+          get() { grep -E "^$1=" .env.example | head -1 | cut -d= -f2-; }
+          echo "clerk_publishable_key=$(get VITE_CLERK_PUBLISHABLE_KEY)" >> "$GITHUB_OUTPUT"
+          echo "clerk_frontend_api_url=$(get VITE_CLERK_FRONTEND_API_URL)" >> "$GITHUB_OUTPUT"
+          echo "clerk_jwt_template=$(get VITE_CLERK_JWT_TEMPLATE)" >> "$GITHUB_OUTPUT"
+          echo "clerk_cli_oauth_client_id=$(get VITE_CLERK_CLI_OAUTH_CLIENT_ID)" >> "$GITHUB_OUTPUT"
+          echo "t3_connect_relay_url=$(get VITE_T3_CONNECT_RELAY_URL)" >> "$GITHUB_OUTPUT"
+          echo "t3_connect_relay_issuer_url=$(get VITE_T3_CONNECT_RELAY_ISSUER_URL)" >> "$GITHUB_OUTPUT"
+          echo "t3_connect_bootstrap_token_audience=$(get VITE_T3_CONNECT_BOOTSTRAP_TOKEN_AUDIENCE)" >> "$GITHUB_OUTPUT"
+          echo "t3_connect_dpop_token_audience=$(get VITE_T3_CONNECT_DPOP_TOKEN_AUDIENCE)" >> "$GITHUB_OUTPUT"
+  bundle:
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      T3CODE_RELEASE_VERSION: 0.1.18-srp.20261230
+      VITE_CLERK_PUBLISHABLE_KEY: ${{ needs.config.outputs.clerk_publishable_key }}
+      VITE_CLERK_FRONTEND_API_URL: ${{ needs.config.outputs.clerk_frontend_api_url }}
+      VITE_CLERK_JWT_TEMPLATE: ${{ needs.config.outputs.clerk_jwt_template }}
+      VITE_CLERK_CLI_OAUTH_CLIENT_ID: ${{ needs.config.outputs.clerk_cli_oauth_client_id }}
+      VITE_T3_CONNECT_RELAY_URL: ${{ needs.config.outputs.t3_connect_relay_url }}
+      VITE_T3_CONNECT_RELAY_ISSUER_URL: ${{ needs.config.outputs.t3_connect_relay_issuer_url }}
+      VITE_T3_CONNECT_BOOTSTRAP_TOKEN_AUDIENCE: ${{ needs.config.outputs.t3_connect_bootstrap_token_audience }}
+      VITE_T3_CONNECT_DPOP_TOKEN_AUDIENCE: ${{ needs.config.outputs.t3_connect_dpop_token_audience }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-node
+      - run: vp install --frozen-lockfile
+      - run: node scripts/build-release-bundle.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: js-bundle
+          path: release-bundle.tar.gz
+          if-no-files-found: error
+  desktop:
+    needs: [config, bundle]
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      version: 0.1.18-srp.20261230
+      release_channel: preview
+      update_channel: preview
+      runner: macos-14
+      platform: mac
+      arch: arm64
+      artifact_name: desktop-macos-arm64-srp
+      clerk_publishable_key: ${{ needs.config.outputs.clerk_publishable_key }}
+      clerk_frontend_api_url: ${{ needs.config.outputs.clerk_frontend_api_url }}
+      clerk_jwt_template: ${{ needs.config.outputs.clerk_jwt_template }}
+      clerk_cli_oauth_client_id: ${{ needs.config.outputs.clerk_cli_oauth_client_id }}
+      t3_connect_relay_url: ${{ needs.config.outputs.t3_connect_relay_url }}
+      t3_connect_relay_issuer_url: ${{ needs.config.outputs.t3_connect_relay_issuer_url }}
+      t3_connect_bootstrap_token_audience: ${{ needs.config.outputs.t3_connect_bootstrap_token_audience }}
+      t3_connect_dpop_token_audience: ${{ needs.config.outputs.t3_connect_dpop_token_audience }}
+      relay_client_tracing: false
+      sentry_dsn: ''
+    secrets: inherit
+  publish:
+    needs: desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos-arm64-srp
+          path: dist
+      - name: Publish release with dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          find dist -type f | sort
+          DMG=$(find dist -name '*.dmg' | head -1)
+          test -n "$DMG"
+          echo "dmg: $DMG"
+          NOTES='Fork SRP (DevSmartSrp/t3code), sincronizado com o upstream pingdotgg/t3code em 1ee5531e, com a correção do portão e o experimento SRP (commit e20cc48 na main). Instalador macOS arm64 sem assinatura Apple: na primeira abertura, o macOS pedirá confirmação manual (clique com o botão direito no app e escolha Abrir, ou permita em Ajustes do Sistema > Privacidade e Segurança). Fork não oficial, sem afiliação com a T3 Tools.'
+          if gh release view srp-v0.1.18-20261230 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload srp-v0.1.18-20261230 "$DMG" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit srp-v0.1.18-20261230 --notes "$NOTES" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create srp-v0.1.18-20261230 "$DMG" --repo "$GITHUB_REPOSITORY" --target main --title 'T3 Code SRP fork v0.1.18 (macOS arm64, sem assinatura)' --notes "$NOTES"
+          fi
+          gh release view srp-v0.1.18-20261230 --repo "$GITHUB_REPOSITORY" --json url,assets
