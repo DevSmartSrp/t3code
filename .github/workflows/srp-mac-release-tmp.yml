@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git show 1ee5531e:pnpm-lock.yaml > pnpm-lock.yaml
+          echo lockfile already fixed; exit 0
           vp install --lockfile-only --no-frozen-lockfile
           git add pnpm-lock.yaml
           git diff --cached --stat
@@ -106,7 +106,7 @@ jobs:
       relay_url: ${{ needs.config.outputs.relay_url }}
       bundle_job: Build JS bundle
       label: macOS arm64
-      runner: macos-14
+      runner: macos-latest
       platform: mac
       target: dmg
       arch: arm64
@@ -131,7 +131,7 @@ jobs:
           DMG=$(find dist -name '*.dmg' | head -1)
           test -n "$DMG"
           echo "dmg: $DMG"
-          NOTES='Fork SRP (DevSmartSrp/t3code), sincronizado com o upstream pingdotgg/t3code em 1ee5531e, com a correção do portão e o experimento SRP + Devin Cloud/UI/DeepWiki/SSH (commit 55d77f5 na main). Instalador macOS arm64 sem assinatura Apple: na primeira abertura, o macOS pedirá confirmação manual (clique com o botão direito no app e escolha Abrir, ou permita em Ajustes do Sistema > Privacidade e Segurança). Fork não oficial, sem afiliação com a T3 Tools.'
+          NOTES='Fork SRP (DevSmartSrp/t3code), sincronizado com o upstream pingdotgg/t3code em 1ee5531e, com a correção do portão e o experimento SRP + Devin Cloud/UI/DeepWiki/SSH (commit bc400f7 na main). Instalador macOS arm64 sem assinatura Apple: na primeira abertura, o macOS pedirá confirmação manual (clique com o botão direito no app e escolha Abrir, ou permita em Ajustes do Sistema > Privacidade e Segurança). Fork não oficial, sem afiliação com a T3 Tools.'
           if gh release view srp-v0.1.18-20261230 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload srp-v0.1.18-20261230 "$DMG" --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit srp-v0.1.18-20261230 --notes "$NOTES" --repo "$GITHUB_REPOSITORY"
