@@ -1,0 +1,28 @@
+name: SRP apply patch tmp
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Apply patch to main and push
+        run: |
+          set -eux
+          git fetch origin srp-apply-installers-tmp
+          git show origin/srp-apply-installers-tmp:t3code-installers.patch > /tmp/installers.patch
+          wc -c /tmp/installers.patch
+          git apply --stat /tmp/installers.patch
+          git apply /tmp/installers.patch
+          rm -f t3code-installers.patch .github/workflows/srp-apply-tmp.yml
+          git status --short
+          git config user.name "DevSmartSrp"
+          git config user.email "DevSmartSrp@users.noreply.github.com"
+          git add -A
+          git commit -m "ci(srp): unsigned installer release workflow for the fork"
+          git push origin HEAD:main
