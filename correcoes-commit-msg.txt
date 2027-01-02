@@ -1,0 +1,4 @@
+fix(srp): read only regular files in effect scan, name the real gate block
+
+Effect detection no longer follows symlinks or special files named like source (a link to /proc/self/fd/0 could block the server event loop). Preflight requiredAction now distinguishes an uncovered contract from an undeclared effect instead of always blaming a missing System Change. Added-lines parsing uses a Map so paths named constructor/toString/__proto__ cannot collide with Object.prototype, honors +++ headers in plain unified diffs without a diff --git line, and preflight looks added lines up by own property only.
+

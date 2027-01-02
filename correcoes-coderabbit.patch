@@ -1,0 +1,209 @@
+diff --git a/packages/srp-engine/src/engine.test.ts b/packages/srp-engine/src/engine.test.ts
+index 1fce7596f..99a78ab0e 100644
+--- a/packages/srp-engine/src/engine.test.ts
++++ b/packages/srp-engine/src/engine.test.ts
+@@ -7,6 +7,7 @@ import * as NodeURL from "node:url";
+ import { describe, expect, it } from "vite-plus/test";
+ 
+ import {
++  addedLinesFromDiff,
+   applyProposal,
+   buildAgentContext,
+   changedPathsFromDiff,
+@@ -551,4 +552,70 @@ describe("srp-engine", () => {
+       "environment",
+     ]);
+   });
++
++  it("effect scan reads only regular source files, never symlinks", () => {
++    const root = fixtureRepo();
++    const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "srp-outside-"));
++    const target = NodePath.join(outside, "evil.ts");
++    NodeFS.writeFileSync(target, "export const load = () => fetch('https://example.invalid');\n");
++    NodeFS.mkdirSync(NodePath.join(root, "packages", "contracts", "src"), { recursive: true });
++    NodeFS.symlinkSync(target, NodePath.join(root, "packages", "contracts", "src", "evil.ts"));
++    const proposal = generateProposal(root);
++    const contract = JSON.parse(proposal.files[".srp/contracts/contracts.json"] ?? "{}") as {
++      "x-effects"?: string[];
++    };
++    expect(contract["x-effects"] ?? []).not.toContain("network");
++  });
++
++  it("added lines: +++ headers without diff --git, inherited-name paths, effect-only action", () => {
++    const byPath = addedLinesFromDiff(
++      [
++        "--- a/packages/contracts/src/index.ts",
++        "+++ b/packages/contracts/src/index.ts",
++        "+export const load = () => fetch('https://example.invalid');",
++        "--- a/constructor",
++        "+++ b/constructor",
++        "+one",
++        "--- a/__proto__",
++        "+++ b/__proto__",
++        "+two",
++        "--- a/gone.ts",
++        "+++ /dev/null",
++        "+not added anywhere",
++      ].join("\n"),
++    );
++    expect(byPath["packages/contracts/src/index.ts"]).toContain("fetch");
++    expect(byPath["constructor"]).toBe("one");
++    expect(byPath["__proto__"]).toBe("two");
++    expect(Object.keys(byPath)).toHaveLength(3);
++
++    // Covered contract + undeclared effect: the required action must
++    // name the effect, not claim there is no covering System Change.
++    const root = fixtureRepo();
++    applyProposal(root, generateProposal(root), { approved: true });
++    const touched = preflight(root, ["packages/contracts/src/index.ts"]).touchedContracts;
++    NodeFS.mkdirSync(NodePath.join(root, ".srp", "changes"), { recursive: true });
++    NodeFS.writeFileSync(
++      NodePath.join(root, ".srp", "changes", "cover.json"),
++      JSON.stringify({
++        identity: "urn:srp:srp.example.org:system-change:fixture-monorepo/cover",
++        title: "Covered change",
++        approval: "approved",
++        affects: touched,
++        compatibility: "compatible",
++        rollback: "Revert.",
++      }),
++    );
++    const result = preflightDiff(
++      root,
++      [
++        "--- a/packages/contracts/src/index.ts",
++        "+++ b/packages/contracts/src/index.ts",
++        "+export const load = () => fetch('https://example.invalid');",
++      ].join("\n"),
++    );
++    expect(result.gate).toBe("blocked");
++    expect(result.requiredAction).toContain("does not declare");
++    expect(result.requiredAction).not.toContain("without an approved covering System Change");
++  });
+ });
+diff --git a/packages/srp-engine/src/engine.ts b/packages/srp-engine/src/engine.ts
+index fd3a0b29c..e73719319 100644
+--- a/packages/srp-engine/src/engine.ts
++++ b/packages/srp-engine/src/engine.ts
+@@ -657,6 +657,11 @@ const detectComponentEffects = (root: string, componentPath: string): SrpEffect[
+   const found = new Set<SrpEffect>();
+   const walk = (dir: string, depth: number): void => {
+     if (depth > 4 || found.size === SRP_EFFECTS.length) return;
++    try {
++      if (!NodeFS.lstatSync(dir).isDirectory()) return;
++    } catch {
++      return;
++    }
+     let entries: NodeFS.Dirent[];
+     try {
+       entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+@@ -667,8 +672,17 @@ const detectComponentEffects = (root: string, componentPath: string): SrpEffect[
+       if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+       const full = NodePath.join(dir, entry.name);
+       if (entry.isDirectory()) walk(full, depth + 1);
+-      else if (/\.(ts|tsx|js|jsx|mts|mjs)$/.test(entry.name) && !/\.test\./.test(entry.name)) {
++      // Regular files only: a symlink or special file (fifo, device,
++      // /proc/self/fd/0) named like source must never be read here --
++      // following it can block the server event loop indefinitely.
++      // Dirent.isFile() is false for symlinks and special files.
++      else if (
++        entry.isFile() &&
++        /\.(ts|tsx|js|jsx|mts|mjs)$/.test(entry.name) &&
++        !/\.test\./.test(entry.name)
++      ) {
+         try {
++          if (!NodeFS.lstatSync(full).isFile()) continue;
+           for (const effect of detectEffects(NodeFS.readFileSync(full, "utf8"))) found.add(effect);
+         } catch {
+           // Unreadable file: no evidence either way; proposal stays partial.
+@@ -1122,6 +1136,8 @@ export const preflight = (
+   }
+   const touched = new Set<string>();
+   const warnings: PreflightWarning[] = [];
++  let blockedByUncoveredContract = false;
++  let blockedByUndeclaredEffect = false;
+   const coveredBy = new Set<string>();
+   const normalizedPaths = [
+     ...new Set(
+@@ -1137,10 +1153,15 @@ export const preflight = (
+       touched.add(contract.identity);
+       // EI-1: added lines exercising a capability the contract does not
+       // declare. Pattern evidence only; silence never certifies purity.
+-      const added = addedLinesByPath[normalized];
+-      if (added) {
++      // Own-property lookup: a changed path named "constructor" or
++      // "__proto__" must not resolve through Object.prototype.
++      const added = Object.hasOwn(addedLinesByPath, normalized)
++        ? addedLinesByPath[normalized]
++        : undefined;
++      if (typeof added === "string" && added) {
+         for (const effect of detectEffects(added)) {
+           if (!(contract.effects ?? []).includes(effect)) {
++            blockedByUndeclaredEffect = true;
+             warnings.push({
+               contract: contract.identity,
+               changedPath: normalized,
+@@ -1164,6 +1185,7 @@ export const preflight = (
+         // A contract touched without an approved covering System
+         // Change closes the gate. A contract declared breaking is
+         // also critical severity.
++        blockedByUncoveredContract = true;
+         const severity = contract.compatibility === "incompatible" ? "critical" : "warning";
+         warnings.push({
+           contract: contract.identity,
+@@ -1207,7 +1229,19 @@ export const preflight = (
+     coveredBy: [...coveredBy].sort(),
+     gate: blocked ? "blocked" : "clear",
+     requiredAction: blocked
+-      ? "Stop: a declared contract is touched without an approved covering System Change. Record a formal unknown or propose a System Change declaring compatibility and consumers, and get human approval before proceeding."
++      ? [
++          "Stop:",
++          ...(blockedByUncoveredContract
++            ? [
++                "a declared contract is touched without an approved covering System Change. Record a formal unknown or propose a System Change declaring compatibility and consumers, and get human approval before proceeding.",
++              ]
++            : []),
++          ...(blockedByUndeclaredEffect
++            ? [
++                "added lines exercise an effect the touched contract does not declare. Declare the effect in the contract (x-effects) or remove the usage before proceeding.",
++              ]
++            : []),
++        ].join(" ")
+       : null,
+     impact,
+     replayCommand: replayFor(normalizedPaths),
+@@ -1839,7 +1873,9 @@ export const changedPathsFromDiff = (diff: string): string[] => {
+ 
+ /** Added lines per file from a unified diff, for effect detection. */
+ export const addedLinesFromDiff = (diff: string): Record<string, string> => {
+-  const byPath: Record<string, string[]> = {};
++  // A Map, not a plain object: paths named "constructor", "toString"
++  // or "__proto__" must not collide with Object.prototype members.
++  const byPath = new Map<string, string[]>();
+   let current: string | undefined;
+   for (const line of diff.split("\n")) {
+     const gitHeader = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+@@ -1847,10 +1883,20 @@ export const addedLinesFromDiff = (diff: string): Record<string, string> => {
+       current = normalizeChangedPath(gitHeader[2]);
+       continue;
+     }
+-    if (line.startsWith("+++")) continue;
+-    if (current && line.startsWith("+")) (byPath[current] ??= []).push(line.slice(1));
++    // Plain unified diffs may have no "diff --git" line; the +++ header
++    // still names the current file ("/dev/null" means it was deleted).
++    const plusHeader = /^\+\+\+ (?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
++    if (plusHeader?.[1]) {
++      current = plusHeader[1] === "/dev/null" ? undefined : normalizeChangedPath(plusHeader[1]);
++      continue;
++    }
++    if (current && line.startsWith("+")) {
++      const lines = byPath.get(current) ?? [];
++      lines.push(line.slice(1));
++      byPath.set(current, lines);
++    }
+   }
+-  return Object.fromEntries(Object.entries(byPath).map(([k, v]) => [k, v.join("\n")]));
++  return Object.fromEntries([...byPath].map(([k, v]) => [k, v.join("\n")]));
+ };
+ 
+ /** Preflight a unified diff directly; the native diff flow's entry point. */
