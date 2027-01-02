@@ -1,4 +1,5 @@
 # TEMPORARY sync workflow -- lives only on branch srp-sync-tmp-2027-01-02.
+
 # Triggered by pushing that branch. It merges the pinned upstream main
 # into the fork main, resolves i18n catalog conflicts, applies the
 # CodeRabbit fixes patch, and pushes main (fast-forward only).
