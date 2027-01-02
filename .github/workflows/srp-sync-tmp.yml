@@ -1,0 +1,58 @@
+# TEMPORARY sync workflow -- lives only on branch srp-sync-tmp-2027-01-02.
+# Triggered by pushing that branch. It merges the pinned upstream main
+# into the fork main, resolves i18n catalog conflicts, applies the
+# CodeRabbit fixes patch, and pushes main (fast-forward only).
+# Delete the temp branch after a successful run; nothing here lands
+# on main except the merge commit and the fix commit.
+name: srp-sync-tmp
+on:
+  push:
+    branches: [srp-sync-tmp-2027-01-02]
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Check out temp branch payload
+        uses: actions/checkout@v4
+        with:
+          ref: srp-sync-tmp-2027-01-02
+          path: .srp-sync-tmp
+      - name: Merge pinned upstream, resolve i18n, apply fixes, push main
+        env:
+          EXPECTED_MAIN: a0ee2fdcf39d3e27e302f7a54ce42c84c9ec497e
+          UPSTREAM_SHA: a88fb80b926c2781fff210832e6d585682da7d33
+        run: |
+          set -euo pipefail
+          git config user.name "DevSmartSrp"
+          git config user.email "devsmartsrp@users.noreply.github.com"
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "$EXPECTED_MAIN" ]; then
+            echo "main moved: $head != $EXPECTED_MAIN -- aborting, re-prepare locally" >&2
+            exit 1
+          fi
+          git fetch https://github.com/pingdotgg/t3code.git "$UPSTREAM_SHA"
+          git merge --no-ff --no-commit "$UPSTREAM_SHA" || true
+          python3 .srp-sync-tmp/resolve-i18n-conflicts.py
+          rm -rf .srp-sync-tmp
+          git commit -m "Merge remote-tracking branch 'upstream/main'" \
+            -m "Sync with pingdotgg/t3code main at a88fb80b9. i18n catalog conflicts resolved by keeping upstream entries verbatim and re-adding the SRP/Devin keys."
+          # Payload was deleted above; restore it from the temp branch
+          # for the fix patch, outside the tracked tree.
+          git fetch origin srp-sync-tmp-2027-01-02
+          mkdir -p /tmp/srp-sync-tmp
+          git show FETCH_HEAD:correcoes-coderabbit.patch > /tmp/srp-sync-tmp/correcoes-coderabbit.patch
+          git show FETCH_HEAD:correcoes-commit-msg.txt > /tmp/srp-sync-tmp/correcoes-commit-msg.txt
+          git apply --check /tmp/srp-sync-tmp/correcoes-coderabbit.patch
+          git apply /tmp/srp-sync-tmp/correcoes-coderabbit.patch
+          git add packages/srp-engine/src/engine.ts packages/srp-engine/src/engine.test.ts
+          git commit -F /tmp/srp-sync-tmp/correcoes-commit-msg.txt
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+          git push origin main
